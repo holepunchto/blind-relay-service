@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "format": "prettier --write .",
-    "test": "prettier --check . && lunte && brittle-node -c test/*.mjs"
+    "test": "prettier --check . && lunte && brittle-node -c test/inspector.mjs"
   },
   "repository": {
     "type": "git",
