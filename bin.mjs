@@ -5,6 +5,10 @@ import { command, flag } from 'paparam'
 import id from 'hypercore-id-encoding'
 import DHT from 'hyperdht'
 import Corestore from 'corestore'
+import b4a from 'b4a'
+import { Server as InspectorServer } from 'hyperdht-inspector'
+import ProtomuxRPCRouter from 'protomux-rpc-router'
+import defaultMiddleware from 'protomux-rpc-middleware'
 import { Server as RelayServer } from 'blind-relay'
 import Instrumentation from 'hyper-instrument'
 import goodbye from 'graceful-goodbye'
@@ -28,6 +32,15 @@ const cmd = command(
     'Secret of the dht-prometheus scraper.  Can be hex or z32.'
   ),
   flag('--scraper-alias [scraper-alias]', '(optional) Alias with which to register to the scraper'),
+  flag('--bootstrap [bootstrap]', 'JSON array of HyperDHT bootstrap nodes'),
+  flag(
+    '--trusted-peer|-t [trusted-peer]',
+    'Public key of a trusted peer. Can be specified multiple times.'
+  ).multiple(),
+  flag(
+    '--dangerously-enable-inspector',
+    'Enable remote process inspection for trusted peers. Disabled by default.'
+  ),
   async function ({ flags }) {
     const logger = pino({ name: SERVICE_NAME })
     const storage = flags.storage || DEFAULT_STORAGE
@@ -39,7 +52,15 @@ const cmd = command(
     logger.info(`Using corestore storage at ${corestoreLoc}`)
     const store = new Corestore(corestoreLoc)
 
-    const dht = new DHT({ port })
+    const dht = new DHT({
+      port,
+      ...(flags.bootstrap ? { bootstrap: JSON.parse(flags.bootstrap) } : {})
+    })
+
+    const trustedPublicKeys = (flags.trustedPeer || []).map((key) => id.decode(key))
+    if (trustedPublicKeys.length > 0) {
+      logger.info({ trustedPublicKeys: trustedPublicKeys.map(id.normalize) }, 'Trusted public keys')
+    }
 
     const relay = new RelayServer({
       createStream(opts) {
@@ -48,6 +69,34 @@ const cmd = command(
     })
 
     let streamErrorsByCode = null
+    let inspectorServer = null
+    let inspectorRouter = null
+
+    if (flags.dangerouslyEnableInspector) {
+      inspectorRouter = new ProtomuxRPCRouter()
+      inspectorRouter.use(
+        defaultMiddleware({
+          logger: {
+            instance: logger
+          }
+        })
+      )
+      inspectorRouter.use({
+        onrequest: (ctx, next) => {
+          const trusted = trustedPublicKeys.some((key) =>
+            b4a.equals(key, ctx.connection.remotePublicKey)
+          )
+          if (!trusted) throw new Error('Only trusted peers can use the inspector RPC router')
+
+          return next()
+        }
+      })
+
+      inspectorServer = new InspectorServer(inspectorRouter)
+      await inspectorRouter.ready()
+
+      logger.warn('Remote process inspector enabled for trusted peers')
+    }
 
     const server = dht.createServer((socket) => {
       socket.setKeepAlive(5000)
@@ -58,6 +107,8 @@ const cmd = command(
       session.on('error', (err) => {
         if (streamErrorsByCode) streamErrorsByCode.inc({ code: normalizeErrorCode(err) })
       })
+
+      if (inspectorServer) inspectorServer.handleConnection(socket)
     })
 
     let instrumentation = null
@@ -65,6 +116,10 @@ const cmd = command(
       if (instrumentation) {
         logger.info('Closing instrumentation')
         await instrumentation.close()
+      }
+      if (inspectorRouter) {
+        logger.info('Closing inspector RPC router')
+        await inspectorRouter.close()
       }
       logger.info('Shutting down blind relay')
       await dht.destroy()
