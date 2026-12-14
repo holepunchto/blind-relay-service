@@ -146,7 +146,8 @@ const cmd = command(
         prometheusAlias,
         scraperSecret,
         prometheusServiceName: SERVICE_NAME,
-        version: packageInfo.version
+        version: packageInfo.version,
+        detailedDhtStats: true
       })
 
       const promClient = instrumentation.promClient
